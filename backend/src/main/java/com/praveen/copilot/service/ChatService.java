@@ -2,6 +2,7 @@ package com.praveen.copilot.service;
 import com.fasterxml.jackson.databind.*;
 import com.praveen.copilot.model.*;
 import com.praveen.copilot.repo.*;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import java.net.URI;
@@ -11,12 +12,13 @@ import java.util.*;
 import java.util.regex.*;
 @Service
 public class ChatService{
- private final Chunks chunks; private final EmbeddingService emb; private final Telemetry telemetry;
+ private final Chunks chunks; private final EmbeddingService emb; private final Telemetry telemetry; private final Documents documents;
  @Value("${copilot.llm-base-url:}") String llmBase;
  @Value("${copilot.llm-api-key:}") String llmKey;
  @Value("${copilot.llm-model:}") String llmModel;
  @Value("${copilot.top-k:5}") int topK;
- public ChatService(Chunks c,EmbeddingService e,Telemetry t){chunks=c;emb=e;telemetry=t;}
+ @Autowired public ChatService(Chunks c,EmbeddingService e,Telemetry t,Documents d){chunks=c;emb=e;telemetry=t;documents=d;}
+ public ChatService(Chunks c,EmbeddingService e,Telemetry t){this(c,e,t,null);}
 
  public record Citation(int index,String documentName,int pageNumber,int chunkIndex,double score,String snippet){}
  public record Result(String answer,String mode,List<Citation> citations,long latencyMs,int promptTokens,int completionTokens){}
@@ -26,7 +28,7 @@ public class ChatService{
  // Words that signal "show me code" rather than a topic.
  static final Set<String> CODE_WORDS=Set.of("code","example","examples","snippet","snippets","paste","program","programme","implement","implementation","syntax","listing","sample");
  // Filler words that carry no topic (on top of EmbeddingService stopwords).
- static final Set<String> FILLER=Set.of("just","please","show","give","tell","explain","complex","book","pdf","document","documents","doc","docs","file","chapter","section","me","some","any","the","a","an","in","from","of","about","write","get","find");
+ static final Set<String> FILLER=Set.of("just","please","show","give","tell","explain","complex","book","pdf","document","documents","doc","docs","file","chapter","section","me","some","any","the","a","an","in","from","of","about","write","get","find","summarize","summarise","summarized","summary","overview","tldr","resume","cv","this","that","it","its");
  public record QueryAnalysis(boolean codeIntent,List<String> topicTokens,String topicText){}
  QueryAnalysis analyse(String question){
   List<String> raw=emb.tokens(question==null?"":question);
@@ -34,6 +36,88 @@ public class ChatService{
   List<String> topic=new ArrayList<>();
   for(String t:raw) if(!CODE_WORDS.contains(t)&&!FILLER.contains(t)&&!topic.contains(t)) topic.add(t);
   return new QueryAnalysis(code,topic,String.join(" ",topic));
+ }
+
+ // ---- Document-aware retrieval ---------------------------------------------
+ // Generic filename words that do not identify a document on their own.
+ static final Set<String> NAME_GENERIC=Set.of("pdf","book","document","documents","doc","docs","file","the","a","an","guide","notes","full","stack");
+ static List<String> nameTokens(String name){
+  List<String> out=new ArrayList<>();
+  for(String t:(name==null?"":name).toLowerCase(Locale.ROOT).split("[^a-z0-9]+"))
+   if(t.length()>1&&!out.contains(t)) out.add(t);
+  return out;
+ }
+ static String normName(String s){ return String.join(" ",nameTokens(s)); }
+ /**
+  * Resolve which document a question refers to, by filename or distinctive
+  * name tokens ("the resume pdf", "rust book", full filename). Returns null
+  * when no document is clearly named. A token only identifies a document if
+  * it is distinctive (appears in exactly one document name), unless two or
+  * more name tokens match.
+  */
+ public static String resolveDocumentName(String question,Collection<String> docNames){
+  if(question==null||docNames==null||docNames.isEmpty()) return null;
+  String q=" "+normName(question)+" ";
+  Set<String> qTokens=new HashSet<>(nameTokens(question));
+  // Exact / near-exact filename mention wins outright.
+  for(String name:docNames){
+   String n=normName(name);
+   if(!n.isBlank()&&q.contains(" "+n+" ")) return name;
+   String noExt=n.replaceAll(" pdf$","");
+   if(noExt.length()>8&&q.contains(" "+noExt+" ")) return name;
+  }
+  // Count in how many document names each token appears.
+  Map<String,Integer> tokenDocCount=new HashMap<>();
+  Map<String,List<String>> perDoc=new LinkedHashMap<>();
+  for(String name:docNames){
+   List<String> toks=nameTokens(name); perDoc.put(name,toks);
+   for(String t:new HashSet<>(toks)) tokenDocCount.merge(t,1,Integer::sum);
+  }
+  String best=null; int bestScore=0;
+  for(var e:perDoc.entrySet()){
+   int score=0;
+   for(String t:e.getValue()){
+    if(!qTokens.contains(t)||NAME_GENERIC.contains(t)) continue;
+    // "resume"/"cv" in the question identifying a resume document, etc.
+    if(tokenDocCount.getOrDefault(t,0)==1) score+=2; else score+=1;
+   }
+   // Question says resume/cv and this document is a resume.
+   if((qTokens.contains("resume")||qTokens.contains("cv"))&&e.getValue().contains("resume")) score+=4;
+   if(score>bestScore){bestScore=score;best=e.getKey();}
+  }
+  return bestScore>=2?best:null;
+ }
+ static final Pattern SUMMARY_INTENT=Pattern.compile(
+  "(?i)\\b(summari[sz]e|summarised|summarized|summary|overview|tldr|tl;dr|brief me|key points|main points)\\b"
+  +"|what is (this|that|the) (document|pdf|doc|file|book) about"
+  +"|what does (this|that|the) (document|pdf|doc|file) (say|cover|contain)");
+ public static boolean isSummaryIntent(String question){
+  return question!=null&&SUMMARY_INTENT.matcher(question).find();
+ }
+ DocumentEntity resolveTarget(String question){
+  if(documents==null) return null;
+  List<DocumentEntity> all=documents.findAllByOrderByIdDesc();
+  String name=resolveDocumentName(question,all.stream().map(d->d.name).toList());
+  if(name==null) return null;
+  return all.stream().filter(d->d.name.equals(name)).findFirst().orElse(null);
+ }
+ DocumentEntity latestUpload(){
+  if(documents==null) return null;
+  List<DocumentEntity> all=documents.findAllByOrderByIdDesc();
+  return all.stream().filter(d->"UPLOAD".equals(d.source)&&"READY".equals(d.status)).findFirst()
+    .orElse(all.stream().filter(d->"READY".equals(d.status)).findFirst().orElse(null));
+ }
+ /** Sample chunks evenly across a document so a summary covers the whole file. */
+ static List<ChunkEntity> sampleChunks(List<ChunkEntity> docChunks,int max){
+  List<ChunkEntity> sorted=new ArrayList<>(docChunks);
+  sorted.sort(Comparator.comparingInt(c->c.chunkIndex));
+  if(sorted.size()<=max) return sorted;
+  List<ChunkEntity> out=new ArrayList<>();
+  for(int i=0;i<max;i++){
+   ChunkEntity c=sorted.get((int)Math.round((double)i*(sorted.size()-1)/(max-1)));
+   if(!out.contains(c)) out.add(c);
+  }
+  return out;
  }
 
  // ---- Code detection --------------------------------------------------------
@@ -75,7 +159,9 @@ public class ChatService{
 
  // ---- Retrieval + reranking -------------------------------------------------
  public List<Scored> retrieve(String question,int k){
-  return rank(chunks.findAll(),question,k,emb);
+  DocumentEntity target=resolveTarget(question);
+  List<ChunkEntity> pool=target!=null?chunks.findByDocumentId(target.id):chunks.findAll();
+  return rank(pool,question,k,emb);
  }
  public static List<Scored> rank(List<ChunkEntity> all,String question,int k,EmbeddingService emb){
   QueryAnalysis qa=new ChatService(null,emb,null).analyse(question);
@@ -129,6 +215,7 @@ public class ChatService{
 
  public Result ask(String question){
   long start=System.currentTimeMillis();
+  if(isSummaryIntent(question)) return summarize(question,start);
   List<Scored> hits=retrieve(question,topK);
   List<Citation> citations=new ArrayList<>();
   for(int i=0;i<hits.size();i++){ ChunkEntity c=hits.get(i).chunk();
@@ -145,6 +232,100 @@ public class ChatService{
   int pt=estimateTokens(prompt), ct=estimateTokens(answer);
   telemetry.save(new TelemetryEntity("CHAT",latency,pt,ct,hits.size(),true,mode+": "+question));
   return new Result(answer,mode,citations,latency,pt,ct);
+ }
+ /** Summary of one document only — never mixes in other documents. */
+ Result summarize(String question,long start){
+  DocumentEntity target=resolveTarget(question);
+  boolean assumed=false;
+  if(target==null){ target=latestUpload(); assumed=target!=null; }
+  if(target==null){
+   String answer="I could not find a document to summarise. Upload a PDF in Documents first, then ask e.g. \"summarize the resume pdf\".";
+   telemetry.save(new TelemetryEntity("CHAT",System.currentTimeMillis()-start,estimateTokens(question),estimateTokens(answer),0,true,"LOCAL_GROUNDED_SUMMARY: "+question));
+   return new Result(answer,"LOCAL_GROUNDED",List.of(),System.currentTimeMillis()-start,estimateTokens(question),estimateTokens(answer));
+  }
+  List<ChunkEntity> sampled=sampleChunks(chunks.findByDocumentId(target.id),8);
+  List<Scored> hits=new ArrayList<>();
+  for(ChunkEntity c:sampled) hits.add(new Scored(c,1.0));
+  List<Citation> citations=new ArrayList<>();
+  for(int i=0;i<hits.size();i++){ ChunkEntity c=hits.get(i).chunk();
+   citations.add(new Citation(i+1,c.documentName,c.pageNumber,c.chunkIndex,1.0,
+     c.text.length()>280?c.text.substring(0,280)+"…":c.text)); }
+  String prompt=buildPrompt("Summarise the document "+target.name+" in a structured way with citations.",hits);
+  String answer=null; String mode="LOCAL_GROUNDED";
+  if(llmConfigured()){
+   try{ answer=callLlm(prompt); mode="LLM"; }
+   catch(Exception ex){ answer=null; mode="LOCAL_GROUNDED_LLM_FALLBACK"; }
+  }
+  if(answer==null||answer.isBlank()) answer=summaryAnswer(target.name,target.pageCount,target.chunkCount,hits,assumed);
+  long latency=System.currentTimeMillis()-start;
+  int pt=estimateTokens(prompt), ct=estimateTokens(answer);
+  telemetry.save(new TelemetryEntity("CHAT",latency,pt,ct,hits.size(),true,mode+"_SUMMARY: "+question));
+  return new Result(answer,mode,citations,latency,pt,ct);
+ }
+ /** Structured extractive summary from sampled chunks of a single document. */
+ public String summaryAnswer(String docName,int pageCount,int chunkCount,List<Scored> hits,boolean assumedLatest){
+  StringBuilder out=new StringBuilder();
+  out.append("Summary of ").append(docName);
+  if(pageCount>0) out.append(" (").append(pageCount).append(pageCount==1?" page":" pages")
+    .append(", ").append(chunkCount).append(" indexed chunks)");
+  out.append(":\n");
+  if(assumedLatest) out.append("(You didn't name a document, so this is your most recently uploaded one. Name a file to summarise a different document.)\n");
+  if(hits.isEmpty()){ out.append("No indexed text was found in this document yet."); return out.toString(); }
+  String allText=String.join(" ",hits.stream().map(h->h.chunk().text).toList());
+  boolean resume=docName.toLowerCase(Locale.ROOT).contains("resume")
+    || Pattern.compile("(?i)\\b(experience|education|technical skills)\\b").matcher(allText).find()
+       && Pattern.compile("(?i)\\b(developer|engineer)\\b").matcher(allText).find();
+  if(resume){
+   // Header: first chunk opening usually holds name + role + contact.
+   String head=hits.get(0).chunk().text.replaceAll("\\s+"," ").trim();
+   out.append("\n• Candidate: ").append(head.substring(0,Math.min(220,head.length()))).append(" [1]");
+   String[][] sections={
+    {"Summary","professional summary|summary|profile|objective"},
+    {"Skills","technical skills|skills|core competencies|technologies"},
+    {"Experience","experience|employment|work history"},
+    {"Projects","projects|project"},
+    {"Education","education|b\\.tech|bachelor|degree|university|college"},
+    {"Certifications","certifications|certification|achievements"}};
+   for(String[] sec:sections){
+    String found=sectionSnippet(hits,sec[1]);
+    if(found!=null) out.append("\n• ").append(sec[0]).append(": ").append(found);
+   }
+   return out.toString();
+  }
+  // Generic document: one representative point per sampled chunk, in order.
+  Set<String> seen=new HashSet<>(); int points=0;
+  for(int i=0;i<hits.size()&&points<6;i++){
+   String s=representativeSentence(hits.get(i).chunk().text);
+   if(s==null) continue;
+   String norm=s.toLowerCase(Locale.ROOT).replaceAll("[^a-z0-9 ]","");
+   if(!seen.add(norm)) continue;
+   out.append("\n• ").append(s).append(" [").append(i+1).append("]"); points++;
+  }
+  if(points==0) out.append("\n• ").append(hits.get(0).chunk().text.substring(0,Math.min(300,hits.get(0).chunk().text.length()))).append(" [1]");
+  return out.toString();
+ }
+ /** First meaningful sentence of a chunk (skips headings/code/short lines). */
+ static String representativeSentence(String text){
+  for(String sentence:(text==null?"":text).replaceAll("\\s+"," ").split("(?<=[.!?])\\s+")){
+   String s=sentence.trim();
+   if(s.length()>=40&&s.length()<=360&&!isCodeLine(s)) return s;
+  }
+  return null;
+ }
+ /** Snippet around a section heading keyword, with citation ref, or null. */
+ String sectionSnippet(List<Scored> hits,String keywordRegex){
+  Pattern kw=Pattern.compile("(?i)\\b(?:"+keywordRegex+")\\b");
+  for(int i=0;i<hits.size();i++){
+   String text=hits.get(i).chunk().text.replaceAll("\\s+"," ").trim();
+   Matcher m=kw.matcher(text);
+   if(m.find()){
+    int from=Math.max(0,m.start());
+    int to=Math.min(text.length(),from+320);
+    String snip=text.substring(from,to).trim();
+    if(snip.length()>=30) return snip+(to<text.length()?"…":"")+" ["+(i+1)+"]";
+   }
+  }
+  return null;
  }
  String buildPrompt(String q,List<Scored> hits){
   StringBuilder s=new StringBuilder("Answer only from the context. Cite sources as [1], [2]. If context is insufficient, say so. Preserve code in fenced code blocks.\n\nContext:\n");
