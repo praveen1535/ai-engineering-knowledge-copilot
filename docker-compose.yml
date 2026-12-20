@@ -1,0 +1,19 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment: {POSTGRES_DB: copilot, POSTGRES_USER: copilot, POSTGRES_PASSWORD: copilot}
+    ports: ["5432:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+  app:
+    build: .
+    ports: ["3000:3000"]
+    environment:
+      PORT: "3000"
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/copilot
+      SPRING_DATASOURCE_USERNAME: copilot
+      SPRING_DATASOURCE_PASSWORD: copilot
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+    depends_on: [postgres]
+volumes: {pgdata: {}}
