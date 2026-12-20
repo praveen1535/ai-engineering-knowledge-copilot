@@ -1,0 +1,22 @@
+server:
+  port: ${BACKEND_PORT:8080}
+spring:
+  application:
+    name: ai-engineering-knowledge-copilot
+  datasource:
+    url: ${SPRING_DATASOURCE_URL:jdbc:h2:file:./data/copilot;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE}
+    username: ${SPRING_DATASOURCE_USERNAME:sa}
+    password: ${SPRING_DATASOURCE_PASSWORD:}
+  jpa:
+    hibernate:
+      ddl-auto: update
+    open-in-view: false
+  servlet:
+    multipart:
+      max-file-size: 10MB
+      max-request-size: 10MB
+copilot:
+  llm-base-url: ${LLM_BASE_URL:}
+  llm-api-key: ${LLM_API_KEY:}
+  llm-model: ${LLM_MODEL:}
+  top-k: ${RETRIEVAL_TOP_K:5}
