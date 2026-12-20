@@ -13,8 +13,8 @@ spring:
     open-in-view: false
   servlet:
     multipart:
-      max-file-size: 10MB
-      max-request-size: 10MB
+      max-file-size: 25MB
+      max-request-size: 25MB
 copilot:
   llm-base-url: ${LLM_BASE_URL:}
   llm-api-key: ${LLM_API_KEY:}
