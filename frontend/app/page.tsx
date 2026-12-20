@@ -12,7 +12,7 @@ const suggestions=[
  'What is ownership in Rust? Show code',
  'How do I check if PostgreSQL uses an index scan?',
 ];
-async function api(path:string,init?:RequestInit){const r=await fetch(path,init);const t=await r.text();let j:any;try{j=JSON.parse(t)}catch{j=t}if(!r.ok)throw new Error(j?.error||t||r.statusText);return j}
+async function api(path:string,init?:RequestInit){const r=await fetch(path,init);const t=await r.text();let j:any;try{j=JSON.parse(t)}catch{j=null}if(!r.ok){const m=j?.error;throw new Error(typeof m==='string'&&m?m:(r.status===413?'File is too large. Maximum upload size is 25MB.':'Request failed ('+r.status+'). Please try again.'))}return j??t}
 function Answer({text}:{text:string}){
  const parts=text.split(/```(?:\w+)?\n?/);
  return <div className='answer'>{parts.map((p,i)=>i%2===1
