@@ -44,4 +44,55 @@ class CopilotTests{
   assertTrue(answer.contains("Cache-aside"),answer);
   assertTrue(answer.contains("[1]"),answer);
  }
+
+ // ---- Document-aware retrieval + summary (exact failing live queries) ----
+ private static final java.util.List<String> LIVE_DOCS=java.util.List.of(
+   "PRAVEEN_BANDI_FULL_STACK_DEVELOPER_RESUME.pdf","Rust_Book.pdf",
+   "JWT Security with Spring Security.pdf","Redis Caching Strategy.pdf");
+ @Test void resolveDocumentFromExactFailingQueries(){
+  assertEquals("PRAVEEN_BANDI_FULL_STACK_DEVELOPER_RESUME.pdf",
+    ChatService.resolveDocumentName("can you just summarize the resume pdf",LIVE_DOCS));
+  assertEquals("PRAVEEN_BANDI_FULL_STACK_DEVELOPER_RESUME.pdf",
+    ChatService.resolveDocumentName("PRAVEEN_BANDI_FULL_STACK_DEVELOPER_RESUME.pdf, can you just summarize this",LIVE_DOCS));
+  assertEquals("Rust_Book.pdf",
+    ChatService.resolveDocumentName("summarize the rust book",LIVE_DOCS));
+  assertEquals("Rust_Book.pdf",
+    ChatService.resolveDocumentName("What is ownership in Rust?",LIVE_DOCS));
+  assertNull(ChatService.resolveDocumentName("How does Redis cache-aside work?",
+    java.util.List.of("Rust_Book.pdf","PRAVEEN_BANDI_FULL_STACK_DEVELOPER_RESUME.pdf")));
+ }
+ @Test void summaryIntentDetection(){
+  assertTrue(ChatService.isSummaryIntent("can you just summarize the resume pdf"));
+  assertTrue(ChatService.isSummaryIntent("PRAVEEN_BANDI_FULL_STACK_DEVELOPER_RESUME.pdf, can you just summarize this"));
+  assertTrue(ChatService.isSummaryIntent("What is this document about?"));
+  assertFalse(ChatService.isSummaryIntent("What is ownership in Rust?"));
+ }
+ @Test void resumeSummaryUsesResumeChunksNotRustSummarizeTrait(){
+  var e=new EmbeddingService();
+  var chat=new ChatService(null,e,null);
+  var resume=chunk(e,"PRAVEEN_BANDI_FULL_STACK_DEVELOPER_RESUME.pdf",1,
+    "PRAVEEN BANDI Java Backend Developer Hyderabad. Professional Summary: Java full stack developer with 3.6 years experience in Spring Boot and React. "
+    +"Technical Skills: Java, Spring Boot, Microservices, REST APIs, PostgreSQL, Redis, Docker, AWS. "
+    +"Experience: Senior Systems Engineer at Infosys and Assistant System Engineer at Tata Consultancy Services. "
+    +"Projects: Collaborative Task Management System and Real-Time Social Platform with WebSockets. "
+    +"Education: B.Tech Electrical and Electronics Engineering, CGPA 6.93.");
+  String answer=chat.summaryAnswer("PRAVEEN_BANDI_FULL_STACK_DEVELOPER_RESUME.pdf",1,7,
+    List.of(new ChatService.Scored(resume,1.0)),false);
+  assertTrue(answer.contains("Summary of PRAVEEN_BANDI_FULL_STACK_DEVELOPER_RESUME.pdf"),answer);
+  assertTrue(answer.contains("Spring Boot"),answer);
+  assertTrue(answer.contains("Infosys"),answer);
+  assertTrue(answer.contains("Education"),answer);
+  assertFalse(answer.contains("Summary trait"),answer);
+  assertFalse(answer.contains("stack of plates"),answer);
+ }
+ @Test void namedDocRetrievalPoolExcludesOtherDocs(){
+  // rank() over only the resolved document's chunks: rust "summarize trait"
+  // chunk must not be able to win a resume question.
+  var e=new EmbeddingService();
+  var resume=chunk(e,"PRAVEEN_BANDI_FULL_STACK_DEVELOPER_RESUME.pdf",1,
+    "PRAVEEN BANDI Java Backend Developer. Technical Skills Java Spring Boot React PostgreSQL. Experience Infosys Tata Consultancy Services.");
+  var hits=ChatService.rank(List.of(resume),
+    "PRAVEEN_BANDI_FULL_STACK_DEVELOPER_RESUME.pdf, can you just summarize this",5,e);
+  assertTrue(hits.stream().allMatch(h->h.chunk().documentName.contains("RESUME")));
+ }
 }
