@@ -18,7 +18,7 @@ public class ApiController{
  public ResponseEntity<?> upload(@RequestParam("file") MultipartFile file){
   try{ return ResponseEntity.status(HttpStatus.CREATED).body(docs.upload(file)); }
   catch(IllegalArgumentException ex){ return ResponseEntity.badRequest().body(Map.of("error",ex.getMessage())); }
-  catch(Exception ex){ return ResponseEntity.status(422).body(Map.of("error",String.valueOf(ex.getMessage()))); }
+  catch(Exception ex){ return ResponseEntity.status(422).body(Map.of("error","Upload failed: "+String.valueOf(ex.getMessage()))); }
  }
  @DeleteMapping("/documents/{id}") public ResponseEntity<Void> delete(@PathVariable Long id){ docs.delete(id); return ResponseEntity.noContent().build(); }
  @PostMapping("/chat") public ChatService.Result chat(@RequestBody @jakarta.validation.Valid ChatRequest req){ return chat.ask(req.question()); }
@@ -38,4 +38,13 @@ public class ApiController{
  }
  @ExceptionHandler(org.springframework.web.bind.MethodArgumentNotValidException.class)
  public ResponseEntity<?> invalid(Exception ex){ return ResponseEntity.badRequest().body(Map.of("error","Question must not be blank")); }
+ @ExceptionHandler(org.springframework.web.multipart.MaxUploadSizeExceededException.class)
+ public ResponseEntity<?> tooLarge(Exception ex){ return ResponseEntity.status(413).body(Map.of("error","File is too large. Maximum upload size is 25MB.")); }
+ @ExceptionHandler({org.springframework.web.multipart.MultipartException.class,
+   org.springframework.web.multipart.support.MissingServletRequestPartException.class})
+ public ResponseEntity<?> badUpload(Exception ex){ return ResponseEntity.badRequest().body(Map.of("error","Upload could not be read. Choose a PDF file (max 25MB) and try again.")); }
+ @ExceptionHandler(IllegalArgumentException.class)
+ public ResponseEntity<?> badArg(IllegalArgumentException ex){ return ResponseEntity.badRequest().body(Map.of("error",String.valueOf(ex.getMessage()))); }
+ @ExceptionHandler(Exception.class)
+ public ResponseEntity<?> unexpected(Exception ex){ return ResponseEntity.status(500).body(Map.of("error","Something went wrong on the server. Please try again.")); }
 }
